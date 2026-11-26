@@ -4,9 +4,10 @@ A single self-contained page (`index.html`, no build step) you open in Chrome on
 screen into the **Tulum venue** DESK panel over **peer-to-peer WebRTC** on your home LAN.
 
 - **Role:** `sharer` (the venue is `viewer`).
-- **Signaling:** the fixed-room mailbox Worker `https://tulum-desk-signal.hartwell.workers.dev`, room `tulum-desk`
-  — it only relays the offer/answer/ICE handshake. The **video is P2P and never touches the Worker.**
-- **STUN:** `stun:stun.l.google.com:19302` (same as the venue) for LAN candidate gathering.
+- **Signaling:** a persistent WebSocket relay, `wss://desk-signal.saturo-tulum.com`. It only forwards the
+  offer/answer/ICE handshake. The **video is P2P and never touches the relay.** No polling anywhere.
+- **STUN:** `stun:stun.l.google.com:19302` and `stun:stun1.l.google.com:19302` (same as the venue) for LAN
+  candidate gathering.
 
 ## Use
 
@@ -16,23 +17,51 @@ screen into the **Tulum venue** DESK panel over **peer-to-peer WebRTC** on your 
    cd ~/Projects/tulum-desk-share && python3 -m http.server 8000
    # then open http://localhost:8000/
    ```
-2. Click **Share Screen** and pick a screen/window. The page resets the room and waits for the venue.
-3. On the headset, enter the venue and press **A** to cycle to **DESK** mode (mode 5). The panel announces
-   `ready`; this page offers; they connect P2P and your screen appears on the panel.
-4. **Stop** (or the browser's own "Stop sharing" bar) tears down and clears the room.
+2. On the headset, enter the venue and press **A** to cycle to **DESK** mode (mode 5). The venue opens its own
+   socket to the relay and keeps it open for the whole DESK session, waiting for a share.
+3. Pick **TEXT** or **VIDEO** (see below; TEXT is the default), click **Share Screen** and pick a screen/window.
+   The page opens the relay socket, sends the offer straight away, and your screen appears on the panel once the
+   P2P connection is up.
+4. **Stop** (or the browser's own "Stop sharing" bar) tears everything down. Click **Share Screen** to share again.
+
+If no connection is made within **45 s** of the offer, the page gives up and asks you to click Share Screen again
+(`?connectTimeoutMs=<ms>` overrides the 45 s for testing). The status line and the on-page step log show each
+handshake step.
+
+## TEXT / VIDEO quality toggle
+
+Two profiles, switchable at any time, including **live while sharing** (applied to the running track and sender;
+no renegotiation, the call never drops). Both capture at 2560×1440 ideal (frame rate capped at 60).
+
+| Profile | For | Track `contentHint` | Frame rate | Sender cap | Degradation preference |
+|---|---|---|---|---|---|
+| **TEXT** (default) | reading terminals and pages | `text` | 15 fps | 10 Mbps / 15 fps | `maintain-resolution` |
+| **VIDEO** | smooth motion | `motion` | 30 fps | 12 Mbps / 30 fps | `maintain-framerate` |
+
+The line under the buttons shows the active profile, the actual capture size and frame rate, and the sender cap.
 
 ## How the handshake flows
 
+Every message is JSON `{ type, data }` over one WebSocket per side.
+
 ```
-sharer (this page)                 viewer (venue DESK)
-  getDisplayMedia
-  POST /reset
-  poll inbox  <----------- "ready"  (posted on DESK-on, re-sent until paired)
-  createOffer, POST "offer" ------->  setRemoteDescription, createAnswer
-  setRemoteDescription  <--- "answer"  POST "answer"
-  POST/apply "ice" <--------------> POST/apply "ice"   (trickle both ways)
-  RTCPeerConnection connected → video track flows P2P → rendered on the panel
+sharer (this page)                          relay                  viewer (venue DESK)
+                                                         <-------  ws open, {type:"hello", role:"viewer"}  (on DESK-on)
+  getDisplayMedia (Share Screen)
+  ws open, {type:"hello", role:"sharer"}  ------->
+  createOffer, setLocalDescription
+  {type:"offer", data:{type,sdp}}         ------------------------>  setRemoteDescription, createAnswer
+  setRemoteDescription  <------------------------------------------  {type:"answer", data:{type,sdp}}
+  {type:"ice"} <---------------------------------------------------> {type:"ice"}   (trickle both ways)
+  RTCPeerConnection connected → sharer closes its socket → video track flows P2P → rendered on the panel
 ```
 
-The viewer re-announces `ready` until connected, so it works regardless of which side starts first, and
-re-entering DESK mode reconnects cleanly (each `ready` triggers a fresh offer, rate-limited by a 2s cooldown).
+- **Offer first:** ICE candidates gathered before the offer is sent are buffered, then trickled right after it,
+  so the offer is always the sharer's first message. Viewer ICE that arrives before the answer is queued and
+  applied once the answer is set.
+- **Socket lifetime (sharer):** opens on Share Screen; closes as soon as the peer connection is connected (no
+  further signaling is needed), on the 45 s connect timeout, on Stop / the share track ending, or when the tab
+  closes.
+- **`peer-left`:** the relay sends it when the venue viewer disconnects; the page logs it.
+- If the socket fails to open, closes before the connection is up, or the peer connection fails, the page tears
+  down and asks you to click Share Screen again.
